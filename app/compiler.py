@@ -30,6 +30,16 @@ log = logging.getLogger("nightwatch.compiler")
 
 MODEL = os.getenv("NW_MODEL", "claude-opus-5-5")
 EFFORT = os.getenv("NW_EFFORT", "low")
+# "gemini" or "anthropic". Defaults to gemini whenever a Gemini key is configured.
+PROVIDER = os.getenv("NW_PROVIDER") or ("gemini" if os.getenv("GEMINI_API_KEY") else "anthropic")
+# Free-tier quota is per model (about 5 requests/minute), so several models are
+# rotated: a model that answers 429/503/404 is benched and the next one is tried.
+GEMINI_MODELS = [m.strip() for m in os.getenv(
+    "NW_GEMINI_MODELS",
+    "gemini-3.5-flash,gemini-3.8-flash,gemini-3-flash-preview,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest",
+).split(",") if m.strip()]
+GEMINI_THINKING = os.getenv("NW_GEMINI_THINKING", "low")  # off | low | high
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 COMPILE_BUDGET_S = float(os.getenv("NW_COMPILE_BUDGET_S", "6.5"))
 CACHE_PATH = Path(os.getenv("NW_RULE_CACHE", Path(__file__).resolve().parent.parent / "data" / "rule_cache.json"))
 SEED_PATH = Path(__file__).resolve().parent.parent / "data" / "seed_rules.json"
@@ -318,7 +328,84 @@ def _extract_json(text: str) -> Any:
     return obj
 
 
+_http = None
+
+
+def _thinking_config(model: str) -> dict | None:
+    if model.startswith("gemini-2.5"):
+        # 2.5 models take a token budget; flash may switch thinking off, pro may not.
+        if GEMINI_THINKING == "off":
+            return {"thinkingBudget": 0 if "flash" in model else 128}
+        return {"thinkingBudget": 1024 if GEMINI_THINKING == "low" else -1}
+    if model.startswith("gemini-") and GEMINI_THINKING != "off":
+        return {"thinkingLevel": GEMINI_THINKING}
+    return None
+
+
+_bench: dict[str, float] = {}  # model -> monotonic time until which it is skipped
+
+
+def _retry_delay(text: str) -> float:
+    m = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', text)
+    return float(m.group(1)) if m else 20.0
+
+
+async def _gemini_once(model: str, messages: list[dict], timeout: float) -> str:
+    global _http
+    if _http is None:
+        import httpx
+        _http = httpx.AsyncClient()
+    gen: dict[str, Any] = {"temperature": 0, "responseMimeType": "application/json", "maxOutputTokens": 4000}
+    tc = _thinking_config(model)
+    if tc:
+        gen["thinkingConfig"] = tc
+    body = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "model" if m["role"] == "assistant" else "user",
+                      "parts": [{"text": m["content"]}]} for m in messages],
+        "generationConfig": gen,
+    }
+    r = await _http.post(GEMINI_URL.format(model=model), json=body, timeout=timeout,
+                         headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+    if r.status_code in (404, 429, 503):
+        _bench[model] = time.monotonic() + (3600.0 if r.status_code == 404 else
+                                            _retry_delay(r.text) if r.status_code == 429 else 10.0)
+        raise _Busy(f"{model} HTTP {r.status_code}")
+    if r.status_code != 200:
+        raise RuntimeError(f"{model} HTTP {r.status_code}: {r.text[:200]!r}")
+    data = r.json()
+    cands = data.get("candidates") or []
+    if not cands:
+        raise RuntimeError(f"{model} returned no candidates: {str(data)[:200]}")
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+
+
+class _Busy(RuntimeError):
+    pass
+
+
+async def _ask_gemini(messages: list[dict], timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    now = time.monotonic()
+    order = [m for m in GEMINI_MODELS if _bench.get(m, 0) <= now] or \
+        sorted(GEMINI_MODELS, key=lambda m: _bench.get(m, 0))[:1]
+    last: Exception | None = None
+    for model in order:
+        remaining = deadline - time.monotonic()
+        if remaining < 0.5:
+            break
+        try:
+            return await _gemini_once(model, messages, remaining)
+        except _Busy as e:
+            last = e
+            log.info("gemini busy, trying next model: %s", e)
+    raise RuntimeError(f"no Gemini model available: {last}")
+
+
 async def _ask_llm(messages: list[dict], timeout: float) -> str:
+    if PROVIDER == "gemini":
+        return await _ask_gemini(messages, timeout)
     client = _get_client()
     resp = await client.beta.messages.create(
         model=MODEL,

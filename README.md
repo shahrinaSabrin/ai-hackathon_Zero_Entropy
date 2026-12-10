@@ -36,7 +36,7 @@ RULES_UPDATE / SESSION_START ─► rule compiler (English → JSON rule)  app/c
 | Requirement | Design choice |
 |---|---|
 | Exact, deterministic answers | The engine, ledger and features are plain deterministic Python. Only the English → rule translation uses an LLM, and every translation is cached by exact text, so the same text always gives the same rule. |
-| Free wording of rules | Claude (`claude-opus-5-5`) translates each rule's **condition** using a cached system prompt that holds the full keyword table, the desk's conventions and worked examples. |
+| Free wording of rules | An LLM (Gemini by default, Claude optionally) translates each rule's **condition** using a system prompt that holds the full keyword table, the desk's conventions and worked examples. On the Gemini free tier (about 5 requests a minute per model), several models are rotated and a rate-limited model is benched until its quota resets. |
 | Fixed outcome words | The **outcome** (decision, reason, freeze, stop) is read with deterministic regexes. The desk always uses fixed words for it, so it needs no model. The LLM's answer is used only if the words are ambiguous. |
 | Catching translation mistakes | Each translation is **cross-checked against the text**. Every number and every quoted string in the text must appear in the rule (feature windows count), and nothing may be invented. Only `event.*` fields from the table are allowed. On a mismatch, the model is asked again with the failures listed. |
 | The 8 s limit | Rules compile **in parallel** and start as soon as a `RULES_UPDATE` arrives, even out of order. The ACK never waits for the compile: only the next money event waits, for up to about 7 s. |
@@ -51,7 +51,7 @@ RULES_UPDATE / SESSION_START ─► rule compiler (English → JSON rule)  app/c
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements-dev.txt
 # or: python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 
-export ANTHROPIC_API_KEY=sk-ant-...   # needed to translate rule texts not in the cache
+cp .env.example .env   # then put your GEMINI_API_KEY in .env (loaded automatically)
 .venv/bin/uvicorn app.main:app --port 8000 --workers 1
 ```
 
@@ -61,14 +61,18 @@ Keep **`--workers 1`**. Each night's state lives in process memory, so a second 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | none | Claude API key used by the rule compiler |
-| `NW_MODEL` | `claude-opus-5-5` | Model that translates rule texts |
-| `NW_EFFORT` | `low` | `low` / `medium` / `high`: trades accuracy against latency |
+| `NW_PROVIDER` | `gemini` if `GEMINI_API_KEY` is set, else `anthropic` | LLM used by the rule compiler |
+| `GEMINI_API_KEY` | none | Gemini API key |
+| `NW_GEMINI_MODELS` | six flash models | Comma-separated models, tried in order when one is rate-limited |
+| `NW_GEMINI_THINKING` | `low` | `off` / `low` / `high`: trades accuracy against latency |
+| `ANTHROPIC_API_KEY` | none | Claude API key (when `NW_PROVIDER=anthropic`) |
+| `NW_MODEL` | `claude-opus-5-5` | Claude model (when `NW_PROVIDER=anthropic`) |
+| `NW_EFFORT` | `low` | Claude effort: `low` / `medium` / `high` |
 | `NW_COMPILE_BUDGET_S` | `6.5` | Time budget to compile one ruleset |
 | `NW_RULE_CACHE` | `data/rule_cache.json` | Translation cache on disk |
 | `LOG_LEVEL` | `INFO` | Logging level |
 
-Server-side refusal fallback (`fallbacks: "default"`) is enabled on compiler calls.
+Variables set in the real environment override `.env`.
 
 ## Testing
 
@@ -77,7 +81,7 @@ Server-side refusal fallback (`fallbacks: "default"`) is enabled on compiler cal
 .venv/bin/python scripts/replay.py tests/night_0.json -v        # Night 0, graded field by field
 .venv/bin/python scripts/replay.py tests/night_0.json --repeat 50   # 50 concurrent nights
 .venv/bin/python scripts/replay.py tests/night_0.json --url https://your-service   # deployed service
-NW_NO_SEED=1 NW_RULE_CACHE=/tmp/eval.json .venv/bin/python scripts/eval_compiler.py # LLM accuracy
+NW_NO_SEED=1 NW_RULE_CACHE=/tmp/eval.json .venv/bin/python scripts/eval_compiler.py # LLM accuracy (8/8 with Gemini)
 ```
 
 - `replay.py` sends the deliveries the way the grader does: out-of-order blocks are sent concurrently with a stagger. It compares status, decision, reasons, matched rules, actions, balance and every fact.
