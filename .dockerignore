@@ -1,0 +1,7 @@
+.venv
+tests
+scripts
+docs
+problem_set
+.env
+**/__pycache__

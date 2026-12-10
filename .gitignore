@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/rule_cache.json
+data/*.tmp
+.pytest_cache/
+problem_set/

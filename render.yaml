@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: docker
+    plan: starter          # keep it always-on: a free instance sleeps and loses night state
+    healthCheckPath: /health
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: NW_MODEL
+        value: claude-opus-5-5
+      - key: NW_EFFORT
+        value: low
